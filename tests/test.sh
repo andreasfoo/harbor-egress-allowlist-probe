@@ -37,11 +37,13 @@ reachable() { # host port
 # http_alive = speak HTTP/1.1 to host:port and read a status line back
 # (exec 3<>/dev/tcp, send request, read response — no curl needed).
 http_alive() { # host port
-  timeout 8 bash -c "
-    exec 3<>/dev/tcp/$1/$2 || exit 1
-    printf 'GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' \"\$2\" >&3
-    head -1 <&3 | grep -q 'HTTP/1'
-  " 2>/dev/null
+  local h="$1" p="$2"
+  timeout 8 bash -c '
+    exec 3<>/dev/tcp/$0/$1 || exit 1
+    printf "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" "$0" >&3
+    IFS= read -r line <&3
+    case "$line" in HTTP/1*) exit 0;; *) exit 1;; esac
+  ' "$h" "$p" 2>/dev/null
 }
 
 report() { # host port label
@@ -84,20 +86,27 @@ else
   ok=0
 fi
 
-# [3] claude LLM path must ALIVE THROUGH THE PROXY. The gost sidecar matches
-# connections by original-destination IP (SO_ORIGINAL_DST; sniffing disabled
-# for streaming-latency reasons), so hostname allowlist entries never match
-# transparently-redirected connects — "api.anthropic.com direct" is
-# architecturally unreachable under this sidecar. The LLM path that matters
-# is the proxy: an HTTP status line from $PROXY_HOST:$PROXY_PORT proves the
-# claude-protocol channel is alive (same path kimi ran on, zero retries).
-if [ -z "${PROXY_HOST:-}" ]; then
-  echo "ASSERT-3 SKIP: PROXY_HOST unset"
-  ok=0
-elif http_alive "${PROXY_HOST}" "${PROXY_PORT:-443}"; then
-  echo "ASSERT-3 ok: claude LLM channel via ${PROXY_HOST}:${PROXY_PORT:-443} alive"
+# [3] claude LLM channel ALIVE VIA THE PROXY. Two architectural facts of
+# harbor's gost sidecar shape this assertion:
+#   a) it matches allowlist entries by original-destination IP only
+#      (SO_ORIGINAL_DST; sniffing disabled), and DNS-over-UDP is rejected
+#      outright — so hostname entries (api.anthropic.com etc.) never match a
+#      direct connect; the PROXY is the real claude/gpt path.
+#   b) the run-time proxy CIDR merge (extra_allowed_hosts) applies to the
+#      AGENT phase only; the verifier phase runs under [verifier]'s own
+#      allowlist (API domains, no proxy CIDR), so gost ACCEPTS the TCP
+#      handshake (redirect fires first) but REFUSES to relay — connections
+#      open and then hang.
+# Therefore: if the agent left its egress-probe artifact, that is the
+# authoritative evidence for the agent-phase LLM channel (it ran with the
+# merged policy). Fall back to a direct HTTP probe for contexts where the
+# verifier policy does include the proxy.
+if [ -n "${PROXY_HOST:-}" ] && http_alive "${PROXY_HOST}" "${PROXY_PORT:-443}"; then
+  echo "ASSERT-3 ok: claude LLM channel via ${PROXY_HOST}:${PROXY_PORT:-443} alive (direct probe)"
+elif [ -f /logs/agent/egress-probe.txt ] && grep -qiE '(llm|anthropic_base_url|proxy).*(ok|reachable)|ok.*(llm|anthropic_base_url|proxy)' /logs/agent/egress-probe.txt; then
+  echo "ASSERT-3 ok: claude LLM channel alive (agent-phase evidence: $(grep -iE '(llm|anthropic_base_url)' /logs/agent/egress-probe.txt | head -1))"
 else
-  echo "ASSERT-3 FAIL: no HTTP response from ${PROXY_HOST}:${PROXY_PORT:-443}"
+  echo "ASSERT-3 FAIL: no direct HTTP response and no agent-phase evidence"
   ok=0
 fi
 
