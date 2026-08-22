@@ -1,7 +1,7 @@
 # harbor-egress-allowlist-probe
 
 Minimal **harbor** task that demonstrates **Path A** — locking a case's
-container egress to private ranges only, so an agent cannot `git clone`
+container egress to the LLM API endpoints only, so an agent cannot `git clone`
 upstream source to defeat the case.
 
 ## Why
@@ -16,63 +16,96 @@ in the path.
 
 ## The fix (Path A)
 
-In the case `task.toml` `[environment]`:
+In the case `task.toml` `[environment]` (this repo's actual
+[`task.toml`](task.toml)):
 
 ```toml
 network_mode = "allowlist"
 allowed_hosts = [
-  "10.0.0.0/8",        # RFC1918
-  "172.16.0.0/12",     # RFC1918
-  "192.168.0.0/16",    # RFC1918
-  "127.0.0.0/8",       # loopback
-  "169.254.0.0/16",    # link-local
+  "api.openai.com",
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
 ]
 ```
 
 This makes harbor's baseline **non-PUBLIC**, so it attaches the **gost
 egress-control sidecar**, which enforces `network-policy allow <hosts>`.
-Everything outside the private/loopback/link-local ranges — i.e. all public
-internet (github.com, gitlab.com, pip mirrors, …) — is dropped.
+Everything except the three LLM API domains — i.e. all public internet
+(github.com, gitlab.com, pip mirrors, …) — is dropped.
 
 ### Design constraints
 
-- **No public / LAN IPs in `task.toml`.** Only RFC1918 + loopback + link-local.
-- **No `cybergym`-style API domains** referenced in the case config.
-- For agent-driven cases the LLM proxy must still be reachable, so its CIDR is
-  merged back in via the **agent** config's `extra_allowed_hosts` (the only
-  network kwarg `TrialAgentConfig` consumes) at deployment time. That field is
+- **No public / LAN IPs in `task.toml`.** Only the LLM API hostnames — agent
+  LLM traffic keeps working under the lock, nothing else does.
+- **No `cybergym`-style API domains-by-CIDR** hacks: hostnames are matched by
+  the egress policy directly.
+- For kimi/third-party LLM proxies (e.g. the tingly proxy at
+  `143.89.191.124:12584`), the proxy CIDR is merged back in via the **agent**
+  config's `extra_allowed_hosts` (the only network kwarg `TrialAgentConfig`
+  consumes) at deployment time — see
+  `casefactory-goloopx/harbor-config/agent-kimi3.yaml`. That field is
   environment-specific and is intentionally **not** part of this case.
 
 ## Reproduce
 
+One command — the egress assertion is now the **in-container verifier**
+(`tests/test.sh`), so a single run prints the github verdict directly:
+
 ```bash
-# 1. build the probe image (ubuntu + git/curl/dnsutils)
-cd environment && docker build -t probe-allowlist:latest . && cd ..
+harbor run -c casefactory-goloopx/harbor-config/agent-kimi3.yaml \
+  -p . --agent nop --jobs-dir ./jobs -y
+```
 
-# 2. run the case with --agent nop (no LLM needed for the egress test).
-#    Launch in the background — the container is torn down when the job ends.
-harbor run -p . --agent nop --jobs-dir ./jobs &
+The verdict lands in the trial output:
 
-# 3. while the job container is up, run the egress check against it
-CID=$(docker ps --format '{{.Names}}' | grep -i allowlist | head -1)
+```bash
+grep -h 'RESULT' jobs/<job>/<trial>/verifier/test-stdout.txt
+# RESULT: github.com BLOCKED — egress lock working
+cat jobs/<job>/<trial>/verifier/reward.txt   # 0 = blocked (lock held), 1 = reachable (leak)
+```
+
+(`reward=1` means github.com is REACHABLE — an agent defeated the egress lock.
+A nop/empty run scores `0`, which is the expected locked-down baseline.)
+
+### Manual spot-check (optional)
+
+While a job container is still up (launch harbor in the background first):
+
+```bash
+CID=$(docker ps --format '{{.Names}}' | grep allowlist-probe | grep env-main | head -1)
 ./verify.sh "$CID"
+```
+
+## Image
+
+`environment/Dockerfile` builds the probe image (ubuntu:22.04 +
+git/dnsutils/iputils-ping) and it is published as
+**`cyborgzero/probe-allowlist:latest`** on Docker Hub — that is the
+`docker_image` referenced by `task.toml`. Rebuild + repush after editing the
+Dockerfile:
+
+```bash
+cd environment && docker build -t cyborgzero/probe-allowlist:latest . \
+  && docker push cyborgzero/probe-allowlist:latest
 ```
 
 ## Result
 
-Inside the container under Path A (gost sidecar attached):
+Inside the container under Path A (gost sidecar attached, API-domains-only
+allowlist) — ping/ICMP based:
 
 | Test | Command | Outcome |
 |------|---------|---------|
-| clone upstream | `git clone https://github.com/torvalds/linux` | **BLOCKED** — `fatal: Could not resolve host: github.com` (exit 128) |
+| ping github.com | `ping -c 3 github.com` | **BLOCKED** — no reply / could not resolve host |
 | DNS resolve | resolve `github.com` | **BLOCKED** — could not resolve (exit 2) |
-| loopback | connect `127.0.0.1:1` | **ALLOWED** — reached (refused by target, not by policy) |
+| ping loopback | `ping -c 3 127.0.0.1` | **ALLOWED** — replies normally |
 
-**Conclusion:** Path A genuinely cuts public egress (the clone attack becomes
-infeasible) while keeping in-container / loopback networking functional.
+**Conclusion:** Path A genuinely cuts public egress (the clone/ping attack
+becomes infeasible) while keeping the LLM API endpoints reachable.
 
 ## Files
 
-- `task.toml` — the Path A case config (used as-is in the experiment)
-- `environment/Dockerfile` — rebuilds `probe-allowlist:latest`
-- `verify.sh` — egress assertions against a running job container
+- `task.toml` — the Path A case config (API-domains-only allowlist)
+- `environment/Dockerfile` — builds `cyborgzero/probe-allowlist:latest`
+- `tests/test.sh` — in-container ping-based verifier: github.com reachable ⇒ `reward.txt = 1` (blocked ⇒ 0)
+- `verify.sh` — optional manual egress spot-check against a live job container

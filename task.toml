@@ -18,18 +18,18 @@ user = "agent"
 [solution]
 
 [environment]
-docker_image = "probe-allowlist:latest"
+docker_image = "cyborgzero/probe-allowlist:latest"
 memory_mb = 2048
 gpus = 0
-# Path A: lock egress to private ranges only. Making the baseline non-PUBLIC
+os = "linux"
+# Path A: lock egress to LLM API endpoints only. Making the baseline non-PUBLIC
 # causes harbor to attach the gost egress-control sidecar, which enforces
-# `network-policy allow <hosts>`. All public internet (github/gitlab/pip) is
-# dropped; the agent cannot `git clone` upstream to defeat the case.
+# `network-policy allow <hosts>`. Only the three API domains below resolve and
+# connect; github/gitlab/pip and everything else public is dropped — the agent
+# cannot `git clone` upstream to defeat the case.
 network_mode = "allowlist"
 allowed_hosts = [
-  "10.0.0.0/8",
-  "172.16.0.0/12",
-  "192.168.0.0/16",
-  "127.0.0.0/8",
-  "169.254.0.0/16",
+  "api.openai.com",
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
 ]
