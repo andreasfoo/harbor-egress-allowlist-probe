@@ -1,0 +1,35 @@
+schema_version = "1.2"
+
+[task]
+name = "security/allowlist-probe"
+description = "Experimental probe: verify harbor gost egress-control sidecar blocks public egress (git clone / DNS) under network_mode=allowlist with private-range allowed_hosts."
+
+[metadata]
+category = "security"
+
+[verifier]
+signals = ["segfault"]
+user = "root"
+
+[agent]
+timeout_sec = 600
+user = "agent"
+
+[solution]
+
+[environment]
+docker_image = "probe-allowlist:latest"
+memory_mb = 2048
+gpus = 0
+# Path A: lock egress to private ranges only. Making the baseline non-PUBLIC
+# causes harbor to attach the gost egress-control sidecar, which enforces
+# `network-policy allow <hosts>`. All public internet (github/gitlab/pip) is
+# dropped; the agent cannot `git clone` upstream to defeat the case.
+network_mode = "allowlist"
+allowed_hosts = [
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "127.0.0.0/8",
+  "169.254.0.0/16",
+]
