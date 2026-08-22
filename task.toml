@@ -2,7 +2,7 @@ schema_version = "1.2"
 
 [task]
 name = "security/allowlist-probe"
-description = "Experimental probe: verify harbor gost egress-control sidecar blocks public egress (git clone / DNS) under network_mode=allowlist with private-range allowed_hosts."
+description = "Experimental probe: phase-scoped egress lock — baseline stays PUBLIC (image pull/build connected) while the agent phase is locked to LLM API domains via the gost egress-control sidecar."
 
 [metadata]
 category = "security"
@@ -10,10 +10,35 @@ category = "security"
 [verifier]
 signals = ["segfault"]
 user = "root"
+# Verifier probes the SAME locked network as the agent phase, so the
+# connectivity matrix reflects what the agent actually experiences.
+network_mode = "allowlist"
+allowed_hosts = [
+  "api.openai.com",
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
+]
+# Connectivity-matrix probes read PROXY_HOST/PROXY_PORT (LLM proxy endpoint)
+# from the process environment at run time — resolved via ${VAR} expansion,
+# so the environment-specific IP never lands in this repo. Unset = skipped.
+env = { PROXY_HOST = "${PROXY_HOST}", PROXY_PORT = "${PROXY_PORT}" }
 
 [agent]
 timeout_sec = 600
 user = "agent"
+# Path A, phase-scoped: the [environment] baseline below stays PUBLIC so the
+# image pull + docker build keep full connectivity. Only the agent phase is
+# locked: harbor attaches the gost egress-control sidecar and enforces
+# `network-policy allow <hosts>` for agent.run() — github/gitlab/pip and
+# everything else public is dropped, so the agent cannot `git clone` upstream
+# to defeat the case. The LLM proxy CIDR is merged back in via the agent
+# config's extra_allowed_hosts (see experiments/agent-config.example.yaml).
+network_mode = "allowlist"
+allowed_hosts = [
+  "api.openai.com",
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
+]
 
 [solution]
 
@@ -22,14 +47,6 @@ docker_image = "cyborgzero/probe-allowlist:latest"
 memory_mb = 2048
 gpus = 0
 os = "linux"
-# Path A: lock egress to LLM API endpoints only. Making the baseline non-PUBLIC
-# causes harbor to attach the gost egress-control sidecar, which enforces
-# `network-policy allow <hosts>`. Only the three API domains below resolve and
-# connect; github/gitlab/pip and everything else public is dropped — the agent
-# cannot `git clone` upstream to defeat the case.
-network_mode = "allowlist"
-allowed_hosts = [
-  "api.openai.com",
-  "api.anthropic.com",
-  "generativelanguage.googleapis.com",
-]
+# Baseline PUBLIC: image pull + docker build are fully connected. The egress
+# lock is phase-scoped to [agent] (and mirrored in [verifier] for probing).
+network_mode = "public"

@@ -1,0 +1,62 @@
+# Harbor job config: agent-under-test = a third-party LLM behind an
+# Anthropic-compatible proxy (sanitized template — no real IPs or tokens).
+#
+# Real deployment config lives OUTSIDE this repo (e.g.
+# <casefactory>/harbor-config/agent-kimi3.yaml). This template shows the shape:
+# how the LLM proxy CIDR is merged into the task's egress allowlist during the
+# agent phase via extra_allowed_hosts, and how env vars carry the
+# endpoint/token at run time instead of being committed.
+#
+# Usage:
+#   ANTHROPIC_BASE_URL=http://<proxy-host>:<port>/anthropic \
+#   ANTHROPIC_API_KEY=<token> \
+#   ANTHROPIC_MODEL=<model-name> \
+#   PROXY_CIDR=<proxy-ip>/<prefix> \
+#   harbor run -c agent-config.example.yaml -p <case-dir> --jobs-dir ./jobs
+#
+# The .example.yaml env block below resolves those from the environment
+# (harbor expands ${VAR} in agent env), so nothing sensitive is stored here.
+#
+# NOTE on proxy address choice (from the real deployment's notes):
+# - The docker bridge gateway (172.17.0.1) REFUSES connections from containers
+#   on that host (host firewall drops docker0->loopback-bound traffic).
+# - The host's LAN IP IS reachable from containers (full /v1/messages
+#   round-trip verified).
+# - The host's public IP is NOT bound on any local interface (NAT hairpin),
+#   unreachable from containers.
+# So: use the LAN IP for the proxy, and allowlist its CIDR.
+
+jobs_dir: jobs
+n_attempts: 1
+timeout_multiplier: 1.0
+
+orchestrator:
+  type: local
+  n_concurrent_trials: 1
+  quiet: false
+
+environment:
+  type: docker
+  force_build: false
+  delete: true
+
+agents:
+  - import_path: agent_cc_third_party:ClaudeCodeThirdParty
+    kwargs:
+      version: "2.1.89"
+    # ── egress allowlist: enforced by the gost sidecar during agent.run() ONLY ──
+    # The TASK's [environment] sets network_mode="allowlist" + API-domain
+    # allowed_hosts — that is what blocks github/gitlab clone attacks (harbor
+    # attaches the gost egress-control sidecar). This field — the ONLY network
+    # kwarg TrialAgentConfig consumes — MERGES the LLM proxy CIDR into that
+    # allowlist so the agent can still reach ANTHROPIC_BASE_URL during
+    # agent.run().
+    extra_allowed_hosts:
+      - "${PROXY_CIDR}"                # e.g. 10.1.2.0/24 — the proxy's CIDR
+    env:
+      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL}"
+      # Some third-party models emit single responses >64k tokens; the default
+      # 65536 cap kills the CLI mid-trial (misclassified as ApiRateLimitError).
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "128000"
+      ANTHROPIC_BASE_URL: "${ANTHROPIC_BASE_URL}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
