@@ -39,6 +39,16 @@ environment:
   type: docker
   force_build: false
   delete: true
+  # /etc/hosts pins for the LLM API hostnames (DNS is dead under the lock —
+  # gost matches by original-dest IP and nftables rejects UDP). Pin them on
+  # the SIDECAR (netns owner), not `main`: harbor's overlay gives main
+  # network_mode: service:egress-sidecar, and Docker rejects extra_hosts on
+  # a container with that network_mode. Shared-netns containers inherit the
+  # owner's /etc/hosts, so main sees the pins. Pair with the resolved IP
+  # literals in task.toml allowed_hosts. See hosts-inject.compose.yaml
+  # (kept out of the repo; recreate from this description).
+  extra_docker_compose:
+    - <path-to>/hosts-inject.compose.yaml
 
 agents:
   - import_path: agent_cc_third_party:ClaudeCodeThirdParty

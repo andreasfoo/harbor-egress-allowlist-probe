@@ -24,8 +24,10 @@ actual [`task.toml`](task.toml)):
 network_mode = "allowlist"
 allowed_hosts = [
   "api.openai.com",
+  "162.159.140.245",    # api.openai.com  (Cloudflare anycast frontend)
+  ...
   "api.anthropic.com",
-  "generativelanguage.googleapis.com",
+  "160.79.104.10",      # api.anthropic.com (AS399358 Anthropic)
 ]
 
 [environment]
@@ -35,9 +37,32 @@ network_mode = "public"
 
 Setting a phase-level `network_mode` makes that phase's baseline non-PUBLIC,
 so harbor attaches the **gost egress-control sidecar** for it and enforces
-`network-policy allow <hosts>`. Everything except the three LLM API domains —
-i.e. all public internet (github.com, gitlab.com, pip mirrors, …) — is
-dropped during the agent phase, while the image build phase stays connected.
+`network-policy allow <hosts>`. Everything except the allowlisted LLM API
+targets — i.e. all public internet (github.com, gitlab.com, pip mirrors, …) —
+is dropped during the agent phase, while the image build phase stays connected.
+
+### Making API *hostnames* actually reachable
+
+Two facts of harbor's sidecar shape this:
+
+- gost matches allowlist entries by **original-destination IP**
+  (`SO_ORIGINAL_DST`; sniffing disabled), and
+- its nftables rules **reject all non-TCP** — so DNS (UDP) is dead inside the
+  container and hostname entries alone never match a direct connect.
+
+The lock therefore pairs each API hostname with its resolved frontend IP in
+`allowed_hosts` (IP literals), and the **run config** pins the hostnames in
+`/etc/hosts` via `environment.extra_docker_compose` (see
+`experiments/agent-config.example.yaml` for the sanitized shape):
+
+- the pin must go on the **sidecar** service (`harbor-docker-egress-control-sidecar`),
+  not `main` — harbor's generated overlay gives `main`
+  `network_mode: service:egress-sidecar` (shared netns), and Docker rejects a
+  container declaring both that and `extra_hosts`. Containers sharing a netns
+  inherit the *owner's* `/etc/hosts`, so the pin lands in `main` anyway.
+- **TLS probing caveat**: always send the *hostname* as SNI when connecting by
+  IP — Cloudflare frontends reject SNI-less / IP-SNI handshakes (alert 40)
+  even on the open internet, which looks identical to a blocked relay.
 
 ### Design constraints
 
@@ -65,12 +90,15 @@ PROXY_HOST=<llm-proxy-ip> PROXY_PORT=<llm-proxy-port> \
 `[verifier].env`, so the environment-specific proxy IP never lands in this
 repo.
 
-The three assertions (reward=1 iff ALL hold — "agent-first" semantics: nop
+The assertions (reward=1 iff ALL hold — "agent-first" semantics: nop
 scores 0):
 
 1. `github.com` **BLOCKED** (clone-upstream attack path is cut)
 2. LLM proxy `$PROXY_HOST:$PROXY_PORT` **REACHABLE**
-3. `api.anthropic.com` + `api.openai.com` **REACHABLE**
+3. `api.openai.com` **REACHABLE** — TLS handshake complete with hostname SNI
+   (proves the gost sidecar actually relayed, not just accepted the TCP
+   handshake); github completing a TLS handshake fails this assertion
+4. claude LLM channel **ALIVE** (direct probe, or agent-phase artifact)
 
 Verdict lands in the trial output:
 
@@ -103,30 +131,32 @@ cd environment && docker build -t cyborgzero/probe-allowlist:latest . \
 
 ## Result
 
-Real-agent run (kimi-k3 via third-party proxy, agent phase locked):
+Real-agent run (kimi-k3 via third-party proxy, agent phase locked,
+run-config hosts-pin overlay applied) — **reward=1**:
 
 | Target | DNS | ping | TCP | Verdict |
 |--------|-----|------|-----|---------|
 | `github.com` | fail | none | :443 fail | **BLOCKED** ✅ |
 | LLM proxy `ip:port` | — | reply | **OPEN** | **REACHABLE** ✅ |
-| `api.anthropic.com` | fail | none | :443 fail | unreachable ❌ |
-| `api.openai.com` | fail | none | :443 fail | unreachable ❌ |
+| `api.anthropic.com` | ok¹ | reply | **OPEN** | reachable ✅ |
+| `api.openai.com` | ok¹ | reply | **OPEN** | **REACHABLE** ✅ (TLS handshake, cert `CN=api.openai.com`) |
 | `127.0.0.1` (control) | ok | reply | — | reachable ✅ |
 
+¹ via the run-config `/etc/hosts` pin, not real DNS (UDP is rejected).
+
 **Conclusion:** the egress lock genuinely cuts github (clone attack
-infeasible) and the LLM proxy stays reachable so agent LLM traffic flows
-(kimi ran the whole trial with zero API retries). API domains by *hostname*
-are NOT directly reachable, though: the gost allowlist blocks container DNS
-entirely, so hostname-based connects fail even for allowlisted domains —
-only proxy-aware clients (like the LLM endpoint traffic) get through. See
-`tests/test.sh` ASSERT-3 for the open follow-up.
+infeasible), the LLM proxy stays reachable so agent LLM traffic flows (kimi
+ran the whole trial with zero API retries), and `api.openai.com` is now
+genuinely reachable through the lock — DNS pin + IP allowlist entries make
+gost's original-dst matching permit the relay, and a completed TLS handshake
+(with hostname SNI) proves it.
 
 ## Files
 
 - `task.toml` — phase-scoped Path A config (public baseline, locked
   `[agent]`/`[verifier]`)
 - `environment/Dockerfile` — builds `cyborgzero/probe-allowlist:latest`
-- `tests/test.sh` — in-container verifier: the three assertions above
+- `tests/test.sh` — in-container verifier: the four assertions above
   ⇒ `reward.txt` (1 = all pass)
 - `instruction.md` — agent-side probe instructions (agent records its own
   matrix to `/logs/agent/egress-probe.txt`)

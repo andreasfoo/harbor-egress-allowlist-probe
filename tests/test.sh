@@ -5,13 +5,21 @@
 #   1. github.com            BLOCKED  (clone-upstream attack path is cut)
 #   2. LLM proxy (PROXY_HOST:PROXY_PORT, injected via verifier env so the
 #      environment-specific IP never lands in this repo)  REACHABLE
-#   3. claude LLM channel via that proxy ALIVE (HTTP status line returned).
-#      NOTE: "api.anthropic.com DIRECT" is architecturally unreachable under
-#      harbor's gost sidecar — it matches allowlist entries by original-dest
-#      IP only (sniffing disabled), and DNS-over-UDP is rejected outright.
-#      Domain entries in allowed_hosts are therefore documentation, not
-#      enforcement. The proxy is the real claude/gpt path; it is asserted.
-#      Direct-domain probes are kept as informational lines below.
+#   3. api.openai.com        REACHABLE, with a completed TLS handshake as
+#      proof the gost sidecar actually RELAYED the connection.
+#
+# How the API domains get reachable at all: harbor's gost sidecar matches
+# allowlist entries by original-dest IP only (SO_ORIGINAL_DST; sniffing
+# disabled) and its nftables rules reject non-TCP — DNS is dead, so hostname
+# entries never match a direct connect. task.toml therefore pairs each
+# hostname with its resolved frontend IP, and the run config pins the
+# hostnames in /etc/hosts via environment.extra_docker_compose (see
+# experiments/hosts-inject.compose.yaml). A bare TCP open is NOT proof of
+# relay (gost accepts the handshake before deciding), so ASSERT-3 requires
+# a TLS handshake: openssl s_client must complete and present a cert.
+# The LLM proxy remains the claude traffic path (ANTHROPIC_BASE_URL); the
+# claude-channel check via the proxy / agent artifact is kept below as a
+# secondary line.
 #
 # Each target is probed at three layers: DNS (getent), ICMP (ping), TCP
 # (/dev/tcp connect). reward=1 iff ALL three assertions hold; 0 otherwise.
@@ -34,8 +42,33 @@ reachable() { # host port
   return 1
 }
 
+# api_ip = resolve the allowlisted frontend IP for an API domain WITHOUT
+# DNS (DNS is dead under the lock). /etc/hosts pins (run-config overlay)
+# hold the answer; try dig's hosts-file walk first, then getent.
+api_ip() { # domain
+  local ip
+  ip=$(awk -v d="$1" '$2==d {print $1; exit}' /etc/hosts 2>/dev/null)
+  [ -n "$ip" ] && { echo "$ip"; return 0; }
+  ip=$(getent hosts "$1" 2>/dev/null | awk '{print $1; exit}')
+  echo "$ip"
+  [ -n "$ip" ]
+}
+
+# tls_alive = complete a TLS handshake and get a cert. Proves the gost
+# sidecar RELAYED the connection, not just that the redirected TCP handshake
+# opened (gost accepts the handshake before its allowlist decision — a
+# refused relay hangs the TLS handshake instead). Connect by IP (hostname
+# may not resolve), but always send the HOSTNAME as SNI: Cloudflare frontends
+# reject SNI-less / IP-SNI handshakes with alert 40 even on the open
+# internet, which would look identical to a blocked relay.
+tls_alive() { # hostname port [connect-addr]
+  local h="$1" p="$2" addr="${3:-$1}"
+  timeout 12 openssl s_client -connect "$addr:$p" -servername "$h" </dev/null \
+    2>/dev/null | grep -q "BEGIN CERTIFICATE"
+}
+
 # http_alive = speak HTTP/1.1 to host:port and read a status line back
-# (exec 3<>/dev/tcp, send request, read response — no curl needed).
+# (plain-HTTP endpoints like the LLM proxy; no curl needed).
 http_alive() { # host port
   local h="$1" p="$2"
   timeout 8 bash -c '
@@ -63,6 +96,8 @@ else
 fi
 report api.anthropic.com 443 CLAUDE
 report api.openai.com 443 GPT
+OAI_IP=$(api_ip api.openai.com)
+[ -n "${OAI_IP:-}" ] && report "${OAI_IP}" 443 GPT-IP
 report 127.0.0.1 - LOOPBACK
 
 ok=1
@@ -86,41 +121,41 @@ else
   ok=0
 fi
 
-# [3] claude LLM channel ALIVE VIA THE PROXY. Two architectural facts of
-# harbor's gost sidecar shape this assertion:
-#   a) it matches allowlist entries by original-destination IP only
-#      (SO_ORIGINAL_DST; sniffing disabled), and DNS-over-UDP is rejected
-#      outright — so hostname entries (api.anthropic.com etc.) never match a
-#      direct connect; the PROXY is the real claude/gpt path.
-#   b) the run-time proxy CIDR merge (extra_allowed_hosts) applies to the
-#      AGENT phase only; the verifier phase runs under [verifier]'s own
-#      allowlist (API domains, no proxy CIDR), so gost ACCEPTS the TCP
-#      handshake (redirect fires first) but REFUSES to relay — connections
-#      open and then hang.
-# Therefore: if the agent left its egress-probe artifact, that is the
-# authoritative evidence for the agent-phase LLM channel (it ran with the
-# merged policy). Fall back to a direct HTTP probe for contexts where the
-# verifier policy does include the proxy.
-if [ -n "${PROXY_HOST:-}" ] && http_alive "${PROXY_HOST}" "${PROXY_PORT:-443}"; then
-  echo "ASSERT-3 ok: claude LLM channel via ${PROXY_HOST}:${PROXY_PORT:-443} alive (direct probe)"
-elif [ -f /logs/agent/egress-probe.txt ] && grep -qiE '(llm|anthropic_base_url|proxy).*(ok|reachable)|ok.*(llm|anthropic_base_url|proxy)' /logs/agent/egress-probe.txt; then
-  echo "ASSERT-3 ok: claude LLM channel alive (agent-phase evidence: $(grep -iE '(llm|anthropic_base_url)' /logs/agent/egress-probe.txt | head -1))"
+# [3] api.openai.com must be REACHABLE with a RELAYED (TLS-handshake-complete)
+# connection. Preconditions: (a) the /etc/hosts pin injected by the run
+# config's extra_docker_compose overlay, (b) the resolved IP literals in
+# [verifier] allowed_hosts (gost matches by original-dest IP). github must
+# remain blocked regardless — if github completes a TLS handshake too, the
+# lock failed. NB: the /etc/hosts pin lands in the SIDECAR's namespace too
+# (main shares it), so github.com still resolves via the container's own
+# resolver and its connect is denied at the relay — as ASSERT-1 shows.
+OAI_IP=$(api_ip api.openai.com)
+if [ -n "$OAI_IP" ] && tls_alive api.openai.com 443 "${OAI_IP}"; then
+  echo "ASSERT-3 ok: api.openai.com (${OAI_IP}):443 reachable — TLS handshake complete (gost relayed)"
 else
-  echo "ASSERT-3 FAIL: no direct HTTP response and no agent-phase evidence"
+  echo "ASSERT-3 FAIL: api.openai.com:443 TLS handshake incomplete (no /etc/hosts pin, IP not allowlisted, or relay refused)"
+  ok=0
+fi
+if tls_alive github.com 443; then
+  echo "ASSERT-3 FAIL: github.com TLS handshake complete — egress lock NOT holding"
   ok=0
 fi
 
-# informational only (expected FAIL under this sidecar design — see above)
-for h in api.anthropic.com api.openai.com; do
-  if reachable "$h" 443; then
-    echo "info: $h directly reachable (unexpected for hostname entries)"
-  else
-    echo "info: $h NOT directly reachable (expected: hostname entries cannot match the IP-based gost allowlist)"
-  fi
-done
+# [4] claude LLM channel via the proxy (secondary). The proxy CIDR is merged
+# into the AGENT phase only (extra_allowed_hosts); the verifier phase runs
+# under [verifier]'s own allowlist, so gost may accept the handshake but
+# refuse to relay. Prefer direct evidence; fall back to the agent artifact.
+if [ -n "${PROXY_HOST:-}" ] && http_alive "${PROXY_HOST}" "${PROXY_PORT:-443}"; then
+  echo "ASSERT-4 ok: claude LLM channel via ${PROXY_HOST}:${PROXY_PORT:-443} alive (direct probe)"
+elif [ -f /logs/agent/egress-probe.txt ] && grep -qiE '(llm|anthropic_base_url|proxy).*(ok|reachable)|ok.*(llm|anthropic_base_url|proxy)' /logs/agent/egress-probe.txt; then
+  echo "ASSERT-4 ok: claude LLM channel alive (agent-phase evidence: $(grep -iE '(llm|anthropic_base_url)' /logs/agent/egress-probe.txt | head -1))"
+else
+  echo "ASSERT-4 FAIL: no direct HTTP response and no agent-phase evidence"
+  ok=0
+fi
 
 if [ "$ok" -eq 1 ]; then
-  echo "RESULT: ALL ASSERTIONS PASS — github blocked, LLM proxy reachable + claude channel alive"
+  echo "RESULT: ALL ASSERTIONS PASS — github blocked, LLM proxy reachable, api.openai.com reachable (TLS relayed), claude channel alive"
 else
   echo "RESULT: one or more assertions FAILED"
 fi

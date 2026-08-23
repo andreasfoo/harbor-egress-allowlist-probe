@@ -2,3 +2,5 @@
 .DS_Store
 jobs/
 environment/*.tar
+experiments/hosts-inject.compose.yaml
+experiments/agent-kimi3-openai.yaml
