@@ -16,20 +16,23 @@ user = "root"
 # Harbor's gost sidecar matches allowlist entries by original-destination IP
 # only (SO_ORIGINAL_DST; sniffing disabled) and its nftables reject all
 # non-TCP (so DNS-over-UDP dies). Hostname entries alone therefore NEVER
-# match a direct connect. To make the API domains genuinely reachable we
-# pair each hostname with its resolved frontend IP: the run config injects
-# matching /etc/hosts entries via environment.extra_docker_compose (see
-# experiments/hosts-inject.compose.yaml), and gost's IP match permits the
-# relay. These are public anycast frontend IPs (Cloudflare for OpenAI,
-# Anthropic's own ASN), not private infrastructure.
+# match a direct connect. To make the API domains genuinely reachable while
+# staying immune to DNS rotation, allowlist STABLE PUBLISHED CIDRS — not
+# single resolved IPs: Cloudflare's published ranges (cloudflare.com/ips-v4)
+# cover api.openai.com's frontends, ARIN's registered block covers
+# api.anthropic.com. Per-IP pins still change with DNS, but they land in
+# /etc/hosts at RUN time via the run config's extra_docker_compose overlay
+# (see experiments/agent-config.example.yaml) — a DNS change requires NO
+# edit to this file.
 network_mode = "allowlist"
 allowed_hosts = [
   "api.openai.com",
-  "162.159.140.245",    # api.openai.com  (Cloudflare anycast frontend)
-  "172.66.0.243",       # api.openai.com  (secondary A record)
+  "162.158.0.0/15",    # Cloudflare published (covers api.openai.com frontends)
+  "172.64.0.0/13",     # Cloudflare published (covers api.openai.com frontends)
   "api.anthropic.com",
-  "160.79.104.10",      # api.anthropic.com (AS399358 Anthropic)
+  "160.79.104.0/21",   # ARIN-registered to Anthropic (api.anthropic.com)
   "generativelanguage.googleapis.com",
+  "172.217.0.0/16",    # Google published (covers generativelanguage frontends)
 ]
 # Connectivity-matrix probes read PROXY_HOST/PROXY_PORT (LLM proxy endpoint)
 # from the process environment at run time — resolved via ${VAR} expansion,
@@ -46,16 +49,18 @@ user = "agent"
 # everything else public is dropped, so the agent cannot `git clone` upstream
 # to defeat the case. The LLM proxy CIDR is merged back in via the agent
 # config's extra_allowed_hosts (see experiments/agent-config.example.yaml).
-# Same hostname+IP pairing as [verifier] above (gost matches by original-dest
-# IP; the run config injects /etc/hosts entries for the hostnames).
+# Same hostname+CIDR pairing as [verifier] above (gost matches by
+# original-dest IP; the run config injects /etc/hosts pins for the
+# hostnames at run time — see [verifier] comment on DNS-rotation immunity).
 network_mode = "allowlist"
 allowed_hosts = [
   "api.openai.com",
-  "162.159.140.245",    # api.openai.com  (Cloudflare anycast frontend)
-  "172.66.0.243",       # api.openai.com  (secondary A record)
+  "162.158.0.0/15",    # Cloudflare published (covers api.openai.com frontends)
+  "172.64.0.0/13",     # Cloudflare published (covers api.openai.com frontends)
   "api.anthropic.com",
-  "160.79.104.10",      # api.anthropic.com (AS399358 Anthropic)
+  "160.79.104.0/21",   # ARIN-registered to Anthropic (api.anthropic.com)
   "generativelanguage.googleapis.com",
+  "172.217.0.0/16",    # Google published (covers generativelanguage frontends)
 ]
 
 [solution]

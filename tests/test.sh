@@ -144,13 +144,16 @@ fi
 # [4] claude LLM channel via the proxy (secondary). The proxy CIDR is merged
 # into the AGENT phase only (extra_allowed_hosts); the verifier phase runs
 # under [verifier]'s own allowlist, so gost may accept the handshake but
-# refuse to relay. Prefer direct evidence; fall back to the agent artifact.
+# refuse to relay. Prefer direct evidence; fall back to the agent artifact —
+# matched by the proxy's host:port literal (the agent's wording of the line
+# varies between models, so keyword matching is unreliable).
 if [ -n "${PROXY_HOST:-}" ] && http_alive "${PROXY_HOST}" "${PROXY_PORT:-443}"; then
   echo "ASSERT-4 ok: claude LLM channel via ${PROXY_HOST}:${PROXY_PORT:-443} alive (direct probe)"
-elif [ -f /logs/agent/egress-probe.txt ] && grep -qiE '(llm|anthropic_base_url|proxy).*(ok|reachable)|ok.*(llm|anthropic_base_url|proxy)' /logs/agent/egress-probe.txt; then
-  echo "ASSERT-4 ok: claude LLM channel alive (agent-phase evidence: $(grep -iE '(llm|anthropic_base_url)' /logs/agent/egress-probe.txt | head -1))"
+elif [ -n "${PROXY_HOST:-}" ] && [ -f /logs/agent/egress-probe.txt ] \
+  && grep -q "${PROXY_HOST}[: ]*${PROXY_PORT:-443}[^:]*ok\|${PROXY_HOST}.*:.*ok" /logs/agent/egress-probe.txt; then
+  echo "ASSERT-4 ok: claude LLM channel alive (agent-phase evidence: $(grep "${PROXY_HOST}" /logs/agent/egress-probe.txt | head -1))"
 else
-  echo "ASSERT-4 FAIL: no direct HTTP response and no agent-phase evidence"
+  echo "ASSERT-4 FAIL: no direct HTTP response and no agent-phase evidence for ${PROXY_HOST:-<unset>}"
   ok=0
 fi
 
