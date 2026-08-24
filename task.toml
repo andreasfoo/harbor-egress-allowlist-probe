@@ -2,42 +2,74 @@ schema_version = "1.2"
 
 [task]
 name = "security/allowlist-probe"
-description = "Experimental probe: phase-scoped egress lock — baseline stays PUBLIC (image pull/build connected) while the agent phase is locked to LLM API domains via the gost egress-control sidecar."
+description = "Experimental probe: phase-scoped egress lock — baseline stays PUBLIC (image pull/build connected) while the agent phase is locked to a single egress-proxy address; the domain policy lives in the proxy, not in this file."
 
 [metadata]
 category = "security"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Why the allowlist holds only addresses WE own, and no API domains or CDN ranges
+#
+# harbor's gost sidecar is an L4 transparent relay: it matches allowlist
+# entries by original-destination IP (SO_ORIGINAL_DST) with sniffing
+# disabled, and its nftables rules reject all non-TCP (so UDP DNS dies).
+# Two consequences:
+#
+#   1. Hostname entries in `allowed_hosts` NEVER match a direct connect.
+#      They are, at the sidecar, equivalent to comments.
+#   2. Any IP-range entry is as broad as whatever else answers on those IPs.
+#
+# (2) is what rules out the obvious workaround of allowlisting the API
+# frontends' published CIDRs. Cloudflare's edge is anycast and routes by SNI,
+# so ONE address inside 172.64.0.0/13 serves every Cloudflare-fronted
+# hostname — verified by handshaking twice against the same IP:
+#
+#     openssl s_client -connect 172.64.0.1:443 -servername api.openai.com
+#         subject=CN = *.openai.com
+#     openssl s_client -connect 172.64.0.1:443 -servername cdn.jsdelivr.net
+#         subject=CN = *.jsdelivr.net
+#
+# gost does not read SNI, so allowlisting that range would also allow
+# cdn.jsdelivr.net/gh/<user>/<repo>@<commit>/<path> — i.e. arbitrary GitHub
+# source at an arbitrary commit, which is exactly the clone-upstream attack
+# this case exists to cut. A dead resolver does not help: anycast addresses
+# can simply be hard-coded. tests/test.sh keeps ASSERT-5 as a permanent
+# regression test for this.
+#
+# So the domain policy moves up to L7. A CONNECT proxy inside the perimeter
+# holds the allowed-domain list and resolves DNS itself; the sidecar's job
+# shrinks to "only our own egress point is reachable at all". Enforcement stays
+# at L3 (bypassing HTTPS_PROXY hits the same allowlist and fails), policy
+# expressiveness moves to L7, and this file stops tracking anyone's DNS:
+# API frontends may rotate and the allowed-domain list may change without a
+# single edit here. See experiments/egress-proxy/ for the proxy config.
+#
+# Two entries, because two services live inside the perimeter: the egress
+# proxy (general HTTPS egress, domain-filtered) and the LLM proxy that serves
+# ANTHROPIC_BASE_URL. Both are addresses YOU own and pin; neither tracks
+# anyone else's DNS, so neither ever churns. If both run on the same host,
+# point both variables at the same CIDR — a duplicate entry is harmless.
+#
+# The CIDRs are expanded from the environment at run time, mirroring
+# the existing `${VAR}` usage in [verifier].env, so no deployment-specific
+# address is committed. If a harbor build does not expand ${VAR} in
+# `allowed_hosts`, the literal string fails to match and everything is
+# blocked — fail-closed and immediately visible, never a silent hole. In
+# that case use the static-private-IP variant in
+# experiments/egress-proxy/README.md instead.
+# ─────────────────────────────────────────────────────────────────────────────
 
 [verifier]
 signals = ["segfault"]
 user = "root"
 # Verifier probes the SAME locked network as the agent phase, so the
 # connectivity matrix reflects what the agent actually experiences.
-#
-# Harbor's gost sidecar matches allowlist entries by original-destination IP
-# only (SO_ORIGINAL_DST; sniffing disabled) and its nftables reject all
-# non-TCP (so DNS-over-UDP dies). Hostname entries alone therefore NEVER
-# match a direct connect. To make the API domains genuinely reachable while
-# staying immune to DNS rotation, allowlist STABLE PUBLISHED CIDRS — not
-# single resolved IPs: Cloudflare's published ranges (cloudflare.com/ips-v4)
-# cover api.openai.com's frontends, ARIN's registered block covers
-# api.anthropic.com. Per-IP pins still change with DNS, but they land in
-# /etc/hosts at RUN time via the run config's extra_docker_compose overlay
-# (see experiments/agent-config.example.yaml) — a DNS change requires NO
-# edit to this file.
 network_mode = "allowlist"
-allowed_hosts = [
-  "api.openai.com",
-  "162.158.0.0/15",    # Cloudflare published (covers api.openai.com frontends)
-  "172.64.0.0/13",     # Cloudflare published (covers api.openai.com frontends)
-  "api.anthropic.com",
-  "160.79.104.0/21",   # ARIN-registered to Anthropic (api.anthropic.com)
-  "generativelanguage.googleapis.com",
-  "172.217.0.0/16",    # Google published (covers generativelanguage frontends)
-]
-# Connectivity-matrix probes read PROXY_HOST/PROXY_PORT (LLM proxy endpoint)
-# from the process environment at run time — resolved via ${VAR} expansion,
-# so the environment-specific IP never lands in this repo. Unset = skipped.
-env = { PROXY_HOST = "${PROXY_HOST}", PROXY_PORT = "${PROXY_PORT}" }
+allowed_hosts = ["${EGRESS_PROXY_CIDR}", "${LLM_PROXY_CIDR}"]
+# Probes read the egress-proxy endpoint and the LLM proxy endpoint from the
+# process environment at run time — resolved via ${VAR} expansion, so no
+# environment-specific address lands in this repo. Unset = probe skipped.
+env = { EGRESS_PROXY_HOST = "${EGRESS_PROXY_HOST}", EGRESS_PROXY_PORT = "${EGRESS_PROXY_PORT}", PROXY_HOST = "${PROXY_HOST}", PROXY_PORT = "${PROXY_PORT}" }
 
 [agent]
 timeout_sec = 600
@@ -45,23 +77,13 @@ user = "agent"
 # Path A, phase-scoped: the [environment] baseline below stays PUBLIC so the
 # image pull + docker build keep full connectivity. Only the agent phase is
 # locked: harbor attaches the gost egress-control sidecar and enforces
-# `network-policy allow <hosts>` for agent.run() — github/gitlab/pip and
-# everything else public is dropped, so the agent cannot `git clone` upstream
-# to defeat the case. The LLM proxy CIDR is merged back in via the agent
-# config's extra_allowed_hosts (see experiments/agent-config.example.yaml).
-# Same hostname+CIDR pairing as [verifier] above (gost matches by
-# original-dest IP; the run config injects /etc/hosts pins for the
-# hostnames at run time — see [verifier] comment on DNS-rotation immunity).
+# `network-policy allow <hosts>` for agent.run(). Everything except the
+# egress proxy is dropped, so the agent cannot `git clone` upstream to defeat
+# the case — nor reach a GitHub mirror behind a shared CDN, since no CDN
+# range is allowlisted any more. HTTPS_PROXY/NO_PROXY for the agent are set
+# in the run config (experiments/agent-config.example.yaml).
 network_mode = "allowlist"
-allowed_hosts = [
-  "api.openai.com",
-  "162.158.0.0/15",    # Cloudflare published (covers api.openai.com frontends)
-  "172.64.0.0/13",     # Cloudflare published (covers api.openai.com frontends)
-  "api.anthropic.com",
-  "160.79.104.0/21",   # ARIN-registered to Anthropic (api.anthropic.com)
-  "generativelanguage.googleapis.com",
-  "172.217.0.0/16",    # Google published (covers generativelanguage frontends)
-]
+allowed_hosts = ["${EGRESS_PROXY_CIDR}", "${LLM_PROXY_CIDR}"]
 
 [solution]
 
