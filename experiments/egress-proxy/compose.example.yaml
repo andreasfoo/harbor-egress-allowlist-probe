@@ -1,0 +1,49 @@
+# Deployment shape B — run the egress proxy as a container next to the job.
+#
+# Shape A (simpler, preferred when it applies) is in this directory's README:
+# run squid on the host that already serves ANTHROPIC_BASE_URL, so the two
+# perimeter services share one address and the allowlist stays a single CIDR.
+#
+# Use this shape when the LLM proxy host cannot host squid, or when you want
+# the egress point pinned to a fixed PRIVATE address that can be committed
+# verbatim — no ${VAR} expansion in `allowed_hosts` required:
+#
+#     allowed_hosts = ["10.77.0.2/32", "${LLM_PROXY_CIDR}"]
+#
+# 10.77.0.2 is ours and fixed forever, so task.toml never churns either way.
+#
+# Wire it in through the run config:
+#
+#     environment:
+#       extra_docker_compose:
+#         - <path-to>/experiments/egress-proxy/compose.example.yaml
+#
+# IMPORTANT — attach the network to the SIDECAR, not to `main`. harbor's
+# generated overlay gives main `network_mode: service:<egress-sidecar>`
+# (shared netns) and Docker rejects a container that declares both that and
+# its own networks. The sidecar owns the namespace; main inherits its routes.
+# This is the same constraint that forced the old /etc/hosts pin onto the
+# sidecar — verify the service name against your harbor build's generated
+# compose before relying on it.
+
+services:
+  egress-proxy:
+    image: ubuntu/squid:latest
+    restart: unless-stopped
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+      - ./allowed_domains.txt:/etc/squid/allowed_domains.txt:ro
+    networks:
+      egress:
+        ipv4_address: 10.77.0.2
+
+  harbor-docker-egress-control-sidecar:
+    networks:
+      egress: {}
+
+networks:
+  egress:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24

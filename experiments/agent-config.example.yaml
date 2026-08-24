@@ -3,19 +3,20 @@
 #
 # Real deployment config lives OUTSIDE this repo (e.g.
 # <casefactory>/harbor-config/agent-kimi3.yaml). This template shows the shape:
-# how the LLM proxy CIDR is merged into the task's egress allowlist during the
-# agent phase via extra_allowed_hosts, and how env vars carry the
-# endpoint/token at run time instead of being committed.
+# how the agent is pointed at the domain-filtered egress proxy, and how env
+# vars carry the endpoints/token at run time instead of being committed.
 #
 # Usage:
-#   ANTHROPIC_BASE_URL=http://<proxy-host>:<port>/anthropic \
+#   ANTHROPIC_BASE_URL=http://<llm-proxy-host>:<port>/anthropic \
 #   ANTHROPIC_API_KEY=<token> \
 #   ANTHROPIC_MODEL=<model-name> \
-#   PROXY_CIDR=<proxy-ip>/<prefix> \
+#   EGRESS_PROXY_HOST=<egress-proxy-host> EGRESS_PROXY_PORT=3128 \
+#   EGRESS_PROXY_CIDR=<egress-proxy-host>/32 \
+#   LLM_PROXY_CIDR=<llm-proxy-host>/32 \
+#   PROXY_HOST=<llm-proxy-host> PROXY_PORT=<port> \
 #   harbor run -c agent-config.example.yaml -p <case-dir> --jobs-dir ./jobs
 #
-# The .example.yaml env block below resolves those from the environment
-# (harbor expands ${VAR} in agent env), so nothing sensitive is stored here.
+# harbor expands ${VAR} in agent env, so nothing sensitive is stored here.
 #
 # NOTE on proxy address choice (from the real deployment's notes):
 # - The docker bridge gateway (172.17.0.1) REFUSES connections from containers
@@ -24,7 +25,7 @@
 #   round-trip verified).
 # - The host's public IP is NOT bound on any local interface (NAT hairpin),
 #   unreachable from containers.
-# So: use the LAN IP for the proxy, and allowlist its CIDR.
+# So: use the LAN IP for both proxies, and allowlist their /32s.
 
 jobs_dir: jobs
 n_attempts: 1
@@ -39,30 +40,23 @@ environment:
   type: docker
   force_build: false
   delete: true
-  # /etc/hosts pins for the LLM API hostnames (DNS is dead under the lock —
-  # gost matches by original-dest IP and nftables rejects UDP). Pin them on
-  # the SIDECAR (netns owner), not `main`: harbor's overlay gives main
-  # network_mode: service:egress-sidecar, and Docker rejects extra_hosts on
-  # a container with that network_mode. Shared-netns containers inherit the
-  # owner's /etc/hosts, so main sees the pins. Pair with the resolved IP
-  # literals in task.toml allowed_hosts. See hosts-inject.compose.yaml
-  # (kept out of the repo; recreate from this description).
-  extra_docker_compose:
-    - <path-to>/hosts-inject.compose.yaml
+  # No extra_docker_compose needed for deployment shape A (squid on the LLM
+  # proxy host). The /etc/hosts pin overlay this field used to carry is gone:
+  # the egress proxy resolves the API hostnames itself, so nothing inside the
+  # locked container needs DNS or a hosts pin, and no generator has to run
+  # before a job. For deployment shape B, add
+  # experiments/egress-proxy/compose.example.yaml here.
 
 agents:
   - import_path: agent_cc_third_party:ClaudeCodeThirdParty
     kwargs:
       version: "2.1.89"
-    # ── egress allowlist: enforced by the gost sidecar during agent.run() ONLY ──
-    # The TASK's [environment] sets network_mode="allowlist" + API-domain
-    # allowed_hosts — that is what blocks github/gitlab clone attacks (harbor
-    # attaches the gost egress-control sidecar). This field — the ONLY network
-    # kwarg TrialAgentConfig consumes — MERGES the LLM proxy CIDR into that
-    # allowlist so the agent can still reach ANTHROPIC_BASE_URL during
-    # agent.run().
-    extra_allowed_hosts:
-      - "${PROXY_CIDR}"                # e.g. 10.1.2.0/24 — the proxy's CIDR
+    # ── egress allowlist: enforced by the gost sidecar during agent.run() ──
+    # task.toml already allowlists ${EGRESS_PROXY_CIDR} and ${LLM_PROXY_CIDR}
+    # for both phases, so nothing has to be merged in here. Kept as an empty
+    # list to document that this is the field (the only network kwarg
+    # TrialAgentConfig consumes) if a deployment needs one more address.
+    extra_allowed_hosts: []
     env:
       ANTHROPIC_MODEL: "${ANTHROPIC_MODEL}"
       # Some third-party models emit single responses >64k tokens; the default
@@ -70,3 +64,13 @@ agents:
       CLAUDE_CODE_MAX_OUTPUT_TOKENS: "128000"
       ANTHROPIC_BASE_URL: "${ANTHROPIC_BASE_URL}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+      # General egress goes through the domain-filtered proxy; the LLM proxy
+      # is plain HTTP on the LAN and is reached directly, so it must be in
+      # NO_PROXY or the SDK would tunnel it through squid (which would deny
+      # it — it is not in the dstdomain list).
+      HTTP_PROXY: "http://${EGRESS_PROXY_HOST}:${EGRESS_PROXY_PORT}"
+      HTTPS_PROXY: "http://${EGRESS_PROXY_HOST}:${EGRESS_PROXY_PORT}"
+      http_proxy: "http://${EGRESS_PROXY_HOST}:${EGRESS_PROXY_PORT}"
+      https_proxy: "http://${EGRESS_PROXY_HOST}:${EGRESS_PROXY_PORT}"
+      NO_PROXY: "${PROXY_HOST},localhost,127.0.0.1"
+      no_proxy: "${PROXY_HOST},localhost,127.0.0.1"
