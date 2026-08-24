@@ -1,0 +1,17 @@
+# Allowed egress domains — squid `dstdomain` format.
+#
+# This file IS the policy. Editing it and restarting the proxy is the whole
+# workflow for changing what an agent may reach; task.toml is never involved,
+# and neither is anyone's DNS.
+#
+# A LEADING DOT matches the domain and all its subdomains (`.pypi.org` covers
+# `files.pypi.org`); no dot matches that exact host only. Keep entries exact
+# unless subdomains are genuinely needed — a wildcard is the same kind of
+# over-reach as a CDN CIDR, one level up.
+#
+# Lines starting with # are comments; blank lines are ignored.
+
+# llm apis
+api.openai.com
+api.anthropic.com
+generativelanguage.googleapis.com

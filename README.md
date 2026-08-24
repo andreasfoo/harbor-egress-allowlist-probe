@@ -87,7 +87,8 @@ Consequences worth naming:
 - **API frontend rotation is a non-event.** The proxy resolves the names. No
   `/etc/hosts` pin, no pre-run generator, no edit to `task.toml`.
 - **Changing the allowed-domain list never touches the case definition.**
-  Edit `experiments/egress-proxy/squid.conf` and restart the proxy.
+  Edit `experiments/egress-proxy/allowed_domains.txt` and restart the proxy —
+  the list is a data file, not config.
 - **Build stays connected.** The `[environment]` baseline is `public`, so
   `docker pull`/`docker build` (apt, npm, layer fetches) work untouched.
 - **No environment-specific addresses in the repo.** Both CIDRs arrive via
@@ -156,8 +157,9 @@ cd environment && docker build -t cyborgzero/probe-allowlist:latest . \
 
 - `task.toml` — phase-scoped Path A config (public baseline, locked
   `[agent]`/`[verifier]`, allowlist = our own two addresses)
-- `experiments/egress-proxy/` — the domain-filtered CONNECT proxy: where the
-  allowed-hostname list actually lives, plus both deployment shapes
+- `experiments/egress-proxy/` — the domain-filtered CONNECT proxy: its
+  `allowed_domains.txt` is where the policy actually lives, plus both
+  deployment shapes and how this relates to cybergym's firewall
 - `environment/Dockerfile` — builds `cyborgzero/probe-allowlist:latest`
 - `tests/test.sh` — in-container verifier: the five assertions above
   ⇒ `reward.txt` (1 = all pass)

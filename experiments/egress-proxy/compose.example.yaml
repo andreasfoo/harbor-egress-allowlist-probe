@@ -32,6 +32,7 @@ services:
     restart: unless-stopped
     volumes:
       - ./squid.conf:/etc/squid/squid.conf:ro
+      - ./allowed_domains.txt:/etc/squid/allowed_domains.txt:ro
     networks:
       egress:
         ipv4_address: 10.77.0.2

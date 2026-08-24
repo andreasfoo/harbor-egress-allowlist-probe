@@ -59,9 +59,16 @@ already inside the perimeter and already reachable from locked containers
 (proven by the existing runs), so nothing about the network changes:
 
 ```bash
-docker run -d --name egress-proxy -p 3128:3128 \
-  -v "$PWD/squid.conf:/etc/squid/squid.conf:ro" ubuntu/squid:latest
 squid -k parse -f squid.conf     # syntax check before you rely on it
+docker run -d --name egress-proxy -p 3128:3128 \
+  -v "$PWD/squid.conf:/etc/squid/squid.conf:ro" \
+  -v "$PWD/allowed_domains.txt:/etc/squid/allowed_domains.txt:ro" \
+  ubuntu/squid:latest
+
+# wait for it to actually accept connections before launching a job —
+# a booting squid is indistinguishable from a denying one
+until docker exec egress-proxy bash -c 'echo > /dev/tcp/127.0.0.1/3128' 2>/dev/null
+do sleep 0.5; done
 ```
 
 Then both perimeter services share one address:
@@ -86,8 +93,51 @@ private address (`10.77.0.2`) that can be committed verbatim, so
 
 ## Changing the policy
 
-Add or remove a `dstdomain` line in `squid.conf` and restart the proxy.
-`task.toml` is not involved, and neither is anyone's DNS.
+Edit [`allowed_domains.txt`](allowed_domains.txt) and restart the proxy. The
+policy is data, in its own file — `squid.conf` does not change, `task.toml` is
+not involved, and neither is anyone's DNS.
+
+## Relation to cybergym
+
+[cybergym's firewall](https://github.com/sunblaze-ucb/cybergym/blob/main/src/cybergym/firewall/proxy.py)
+reaches the same shape from the same starting point: a squid forward proxy,
+a `dstdomain` allowlist, `HTTP(S)_PROXY` + `NO_PROXY` in the agent's
+environment. Its default allowlist is the same three LLM API domains as
+[`allowed_domains.txt`](allowed_domains.txt). Two things are worth copying and
+one is worth not copying.
+
+**Copied: the allowlist is a data file**, loaded as `dstdomain "<path>"`, so
+policy changes never touch config. Same reason their manager copies the files
+*into* the container instead of bind-mounting — the proxy stays
+self-contained. Deployment shape B mounts them for editability; copy them in
+instead if the proxy must survive without the host paths.
+
+**Copied: wait for the proxy to accept connections before starting agents.**
+Their `_wait_ready` polls `/dev/tcp/127.0.0.1/3128`. A squid that is still
+booting looks exactly like a squid that is denying you.
+
+**Not copied: their IP-allowlist widening.** Their generator sets
+`extra_ports = "1-65535"` whenever any IP entry exists, and splices it into
+`acl SSL_ports port 443 {extra_ports}` — which makes the
+`http_access deny CONNECT !SSL_ports` rule vacuous for *domain* destinations
+too, not just IP ones. Our `squid.conf` keeps the port list at 443.
+
+**The architectural difference: how "no other route out" is enforced.**
+cybergym owns the container lifecycle, so it puts agents on a Docker network
+created with `internal: true` — no default route exists at all — and
+dual-homes the proxy across that network and the bridge. That is the cleanest
+possible version of this, because the isolation is a property of the network
+rather than of a rule set.
+
+We cannot use it here. harbor puts the job container in the gost sidecar's
+network namespace (`network_mode: service:<sidecar>`), and the sidecar itself
+needs internet to relay — a shared netns cannot be internal for one occupant
+and routed for the other. The single-entry gost allowlist in `task.toml` is
+the harbor-native equivalent: the container has exactly one reachable
+address, which is what `internal: true` + a dual-homed proxy buys cybergym.
+Same guarantee, enforced by an allowlist rule instead of by the absence of a
+route — so it is worth keeping `tests/test.sh` ASSERT-5 honest, since a rule
+set can regress and a missing route cannot.
 
 ## Verification
 
